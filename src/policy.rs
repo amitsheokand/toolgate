@@ -9,6 +9,7 @@ use crate::event::{NormalizedArgs, Phase, ToolEvent, ToolKind};
 use crate::gate::{self, Rules, Verdict};
 use crate::read;
 use crate::run;
+use crate::shell_deny::ProgramDeny;
 
 /// Enforce applies decisions; observe logs only (vanilla arm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -61,18 +62,13 @@ fn default_min_bytes() -> usize {
     4096
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ShellRule {
     #[serde(skip)]
     pub rules: Rules,
-}
-
-impl Default for ShellRule {
-    fn default() -> Self {
-        Self {
-            rules: Rules::default(),
-        }
-    }
+    /// Programs refused wherever they run in a command (`[shell]` keys).
+    #[serde(flatten)]
+    pub program_deny: ProgramDeny,
 }
 
 /// Full policy (TOML on disk + compiled defaults).
@@ -206,7 +202,10 @@ fn decide_pre(event: &ToolEvent, policy: &Policy) -> Decision {
         ToolKind::Read => read_pre(event, policy),
         ToolKind::Glob if policy.glob.require_path_scope => scope_pre(event, "glob.unscoped"),
         ToolKind::Grep if policy.grep.require_path_scope => scope_pre(event, "grep.unscoped"),
-        ToolKind::Shell => shell_pre(event, &policy.shell.rules, &event.cwd),
+        ToolKind::Shell => match program_deny_pre(event, &policy.shell.program_deny) {
+            Decision::Allow => shell_pre(event, &policy.shell.rules, &event.cwd),
+            deny => deny,
+        },
         _ => Decision::Allow,
     }
 }
@@ -291,6 +290,21 @@ fn args_has_path_scope(args: &NormalizedArgs) -> bool {
         }
     }
     false
+}
+
+fn program_deny_pre(event: &ToolEvent, deny: &ProgramDeny) -> Decision {
+    let cmd = event.args.command.as_deref().unwrap_or("");
+    match deny.denied(cmd) {
+        None => Decision::Allow,
+        Some(found) => Decision::Deny {
+            agent_message: if deny.deny_message.is_empty() {
+                format!("`{found}` is refused by policy")
+            } else {
+                format!("`{found}` is refused: {}", deny.deny_message)
+            },
+            rule_id: "shell.program_deny".into(),
+        },
+    }
 }
 
 fn shell_pre(event: &ToolEvent, rules: &Rules, root: &str) -> Decision {
@@ -489,6 +503,47 @@ mod tests {
         );
         let out = decide(&event, &policy, None);
         assert!(matches!(out.raw, Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn shell_program_deny_from_policy_file() {
+        let policy: Policy = toml::from_str(
+            r#"
+mode = "enforce"
+[shell]
+deny_programs = ["kill", "pkill", "killall"]
+deny_subcommands = [["systemctl", "kill"]]
+deny_message = "use coord-argon bin/kill-exact"
+[[shell.exceptions]]
+command = "kill-exact"
+reason = "ends one pid only when PID:START matches"
+"#,
+        )
+        .unwrap();
+        let run = |cmd: &str| {
+            let event = ev(
+                ToolKind::Shell,
+                Phase::Pre,
+                NormalizedArgs {
+                    command: Some(cmd.into()),
+                    ..Default::default()
+                },
+            );
+            decide(&event, &policy, None).raw
+        };
+        match run("true; bash -c 'pkill -f x'") {
+            Decision::Deny {
+                agent_message,
+                rule_id,
+            } => {
+                assert_eq!(rule_id, "shell.program_deny");
+                assert!(agent_message.contains("kill-exact"), "{agent_message}");
+            }
+            other => panic!("not denied: {other:?}"),
+        }
+        assert_eq!(run("kill-exact --yes 1:2"), Decision::Allow);
+        // the compiled rules still apply
+        assert!(matches!(run("rm -rf /"), Decision::Deny { .. }));
     }
 
     #[test]

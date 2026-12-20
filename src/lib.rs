@@ -11,6 +11,7 @@ pub mod hook;
 pub mod policy;
 pub mod read;
 pub mod run;
+pub mod shell_deny;
 pub mod telemetry;
 
 #[cfg(feature = "server")]
