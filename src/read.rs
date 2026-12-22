@@ -19,8 +19,6 @@ use thiserror::Error;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
 
 /// Default window radius around `line` (→ ~200-line windows).
 pub const DEFAULT_RADIUS: u64 = 100;
@@ -192,9 +190,8 @@ fn open_nofollow(path: &Path, write: bool) -> Result<File, Error> {
         opts.read(true);
     }
     let file = opts.open(path).map_err(Error::from)?;
-    let fd = file.as_raw_fd();
-    let fd_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
-    let fd_meta = fs::metadata(&fd_path).map_err(Error::from)?;
+    // fstat on the descriptor itself: macOS has no /proc/self/fd, so every open there failed with NotFound.
+    let fd_meta = file.metadata().map_err(Error::from)?;
     if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
         return Err(Error::Escape(format!(
             "path identity changed during open: {}",
