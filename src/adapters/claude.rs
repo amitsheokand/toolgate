@@ -50,9 +50,25 @@ fn response_text(v: &Value) -> String {
     }
 }
 
-pub fn render(event_name: &str, outcome: &PolicyOutcome) -> Value {
+/// Claude Code takes a replacement only in the output shape of the tool: with plain text for a
+/// Bash result it shows an error and keeps the original. So the result stays the object it was:
+/// `stdout` gets the text, which already holds both streams, and every other field is unchanged.
+fn keep_shape(mut reply: Value, input: &Value) -> Value {
+    let shape = input.get("tool_response").and_then(Value::as_object);
+    let text = reply.pointer_mut("/hookSpecificOutput/updatedToolOutput");
+    if let (Some(shape), Some(text)) = (shape.filter(|o| o.contains_key("stdout")), text) {
+        let mut shape = shape.clone();
+        shape.insert("stdout".into(), text.take());
+        shape.insert("stderr".into(), json!(""));
+        *text = Value::Object(shape);
+    }
+    reply
+}
+
+pub fn render(event_name: &str, input: &Value, outcome: &PolicyOutcome) -> Value {
     match event_name {
-        "PreToolUse" | "PostToolUse" => muse::render(event_name, outcome),
+        "PreToolUse" => muse::render(event_name, outcome),
+        "PostToolUse" => keep_shape(muse::render(event_name, outcome), input),
         other => cursor::render(other, outcome),
     }
 }
@@ -75,6 +91,32 @@ mod tests {
             }
         );
         assert_eq!(ev.session_id, "s1");
+    }
+
+    #[test]
+    fn a_clipped_bash_result_keeps_its_shape_and_an_mcp_result_stays_text() {
+        let replace = || crate::policy::Decision::ReplaceOutput {
+            text: "clipped".into(),
+            rule_id: "clip.output".into(),
+        };
+        let outcome = PolicyOutcome {
+            raw: replace(),
+            applied: replace(),
+            rule_id: Some("clip.output".into()),
+        };
+        let updated = |input: &Value| {
+            render("PostToolUse", input, &outcome)["hookSpecificOutput"]["updatedToolOutput"]
+                .clone()
+        };
+        let bash = json!({"tool_name": "Bash", "tool_response": {
+            "stdout": "long", "stderr": "err", "interrupted": true, "isImage": false, "later": 1}});
+        assert_eq!(
+            updated(&bash),
+            json!({"stdout": "clipped", "stderr": "", "interrupted": true, "isImage": false, "later": 1})
+        );
+        let mcp =
+            json!({"tool_name": "mcp__a__b", "tool_response": [{"type": "text", "text": "long"}]});
+        assert_eq!(updated(&mcp), json!("clipped"));
     }
 
     #[test]
