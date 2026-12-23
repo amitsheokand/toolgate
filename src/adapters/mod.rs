@@ -30,11 +30,17 @@ pub fn parse_event(harness: Harness, event_name: &str, value: &Value) -> ToolEve
     }
 }
 
-/// Render harness-specific reply JSON from an applied decision.
+/// Render harness-specific reply JSON from an applied decision. `input` is the hook payload the
+/// decision was made on.
 #[must_use]
-pub fn render_reply(harness: Harness, event_name: &str, outcome: &PolicyOutcome) -> Value {
+pub fn render_reply(
+    harness: Harness,
+    event_name: &str,
+    input: &Value,
+    outcome: &PolicyOutcome,
+) -> Value {
     match harness {
-        Harness::Claude => claude::render(event_name, outcome),
+        Harness::Claude => claude::render(event_name, input, outcome),
         Harness::Cursor => cursor::render(event_name, outcome),
         Harness::Muse => muse::render(event_name, outcome),
         Harness::Opencode => opencode::render(event_name, outcome),
@@ -48,6 +54,7 @@ pub fn allow_reply(harness: Harness, event_name: &str) -> Value {
     render_reply(
         harness,
         event_name,
+        &Value::Null,
         &PolicyOutcome {
             raw: Decision::Allow,
             applied: Decision::Allow,

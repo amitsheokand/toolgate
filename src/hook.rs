@@ -271,7 +271,7 @@ fn run_hook(harness: Harness, event_name: &str, value: &Value, env: &HookEnv) ->
         let row = row_from(&event, &outcome, policy.mode);
         append_row(&env.paths.telemetry_file, &row);
     }
-    adapters::render_reply(harness, event_name, &outcome)
+    adapters::render_reply(harness, event_name, value, &outcome)
 }
 
 /// Read stdin, run policy hook, print one JSON object (exit 0).
