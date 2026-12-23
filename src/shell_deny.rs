@@ -109,6 +109,8 @@ pub struct CommandDeny {
     pub harnesses: Vec<String>,
 }
 
+const RTK_RUNNERS: &[&str] = &["proxy", "run", "err", "test", "summary"];
+
 /// Options of the refused programs that take the next word as their value.
 const VALUED_GLOBALS: &[&str] = &[
     "-C",
@@ -209,6 +211,27 @@ impl ProgramDeny {
                     && starts_with_operands(&words[i + 1..], &r.words[1..])
             }) {
                 return Some(rule.words.join(" "));
+            }
+            // `rtk <program> ...` runs the program (a Pi extension rewrites commands into this form), as do
+            // `rtk proxy|run|err|test|summary <command>`.
+            if base == "rtk" {
+                i += 1;
+                while words.get(i).is_some_and(|w| w.starts_with('-')) {
+                    i += 1;
+                }
+                if words
+                    .get(i)
+                    .is_some_and(|w| RTK_RUNNERS.contains(&w.as_str()))
+                {
+                    i += 1;
+                    while let Some(w) = words.get(i).filter(|w| w.starts_with('-')) {
+                        if w == "-c" {
+                            return self.shell_c(&words[i..], depth);
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
             }
             if SHELLS.contains(&base) {
                 return self.shell_c(&words[i + 1..], depth);
@@ -419,6 +442,33 @@ mod tests {
         let driver = p.for_harness("claude");
         assert_eq!(driver.denied("git push"), None);
         assert!(driver.denied("gh pr create").is_some());
+    }
+
+    #[test]
+    fn rtk_does_not_hide_the_program() {
+        let p = policy();
+        for cmd in [
+            "rtk kill 1",
+            "rtk -v kill 1",
+            "rtk proxy kill 1",
+            "rtk proxy -- kill 1",
+            "rtk err pkill x",
+            "rtk test kill 1",
+            "rtk summary killall x",
+            "rtk run -c 'kill 1'",
+            "rtk systemctl --user kill x",
+            "timeout 5 rtk proxy env A=1 kill 1",
+        ] {
+            assert!(p.denied(cmd).is_some(), "not denied: {cmd}");
+        }
+        for cmd in [
+            "rtk git log",
+            "rtk grep kill src",
+            "rtk proxy echo kill",
+            "rtk gain",
+        ] {
+            assert_eq!(p.denied(cmd), None, "denied: {cmd}");
+        }
     }
 
     #[test]
