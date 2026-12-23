@@ -61,6 +61,52 @@ const UNWRAP: &[(&str, &[&str])] = &[
     ),
     ("doas", &["-u", "-C"]),
     ("time", &["-f", "-o", "--format", "--output"]),
+    (
+        "setpriv",
+        &[
+            "--reuid",
+            "--regid",
+            "--groups",
+            "--inh-caps",
+            "--ambient-caps",
+            "--bounding-set",
+            "--securebits",
+            "--pdeathsig",
+            "--selinux-label",
+            "--apparmor-profile",
+        ],
+    ),
+    (
+        "systemd-run",
+        &[
+            "-p",
+            "--property",
+            "-E",
+            "--setenv",
+            "-u",
+            "--unit",
+            "-M",
+            "--machine",
+            "-H",
+            "--host",
+            "--uid",
+            "--gid",
+            "--slice",
+            "--description",
+            "--working-directory",
+            "--nice",
+            "--service-type",
+            "--on-active",
+            "--on-calendar",
+            "--on-boot",
+            "--on-startup",
+            "--on-unit-active",
+            "--on-unit-inactive",
+            "--path-property",
+            "--socket-property",
+            "--timer-property",
+        ],
+    ),
     ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
 ];
 
@@ -108,6 +154,8 @@ pub struct CommandDeny {
     #[serde(default)]
     pub harnesses: Vec<String>,
 }
+
+const RTK_RUNNERS: &[&str] = &["proxy", "run", "err", "test", "summary"];
 
 /// Options of the refused programs that take the next word as their value.
 const VALUED_GLOBALS: &[&str] = &[
@@ -209,6 +257,64 @@ impl ProgramDeny {
                     && starts_with_operands(&words[i + 1..], &r.words[1..])
             }) {
                 return Some(rule.words.join(" "));
+            }
+            // `rtk <program> ...` runs the program (a Pi extension rewrites commands into this form), as do
+            // `rtk proxy|run|err|test|summary <command>`.
+            if base == "rtk" {
+                i += 1;
+                while words.get(i).is_some_and(|w| w.starts_with('-')) {
+                    i += 1;
+                }
+                if words
+                    .get(i)
+                    .is_some_and(|w| RTK_RUNNERS.contains(&w.as_str()))
+                {
+                    i += 1;
+                    while let Some(w) = words.get(i).filter(|w| w.starts_with('-')) {
+                        if w == "-c" {
+                            return self.shell_c(&words[i..], depth);
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            let rest = &words[i + 1..];
+            // the command follows -c / --command
+            if base == "nix" || base == "script" {
+                let at = rest.iter().position(|w| {
+                    // `script -qc` bundles the flag
+                    w == "--command"
+                        || w == "-c"
+                        || (base == "script"
+                            && !w.starts_with("--")
+                            && w.starts_with('-')
+                            && w.ends_with('c'))
+                })?;
+                let after = &rest[at + 1..];
+                return if base == "script" {
+                    self.scan(after.first()?, depth + 1)
+                } else {
+                    self.check_words(after, depth + 1)
+                };
+            }
+            if base == "direnv" {
+                return match rest {
+                    [exec, _dir, cmd @ ..] if exec == "exec" => self.check_words(cmd, depth + 1),
+                    _ => None,
+                };
+            }
+            // watch hands its arguments to `sh -c`
+            if base == "watch" {
+                let mut at = 0;
+                while let Some(w) = rest.get(at).filter(|w| w.starts_with('-')) {
+                    at += if ["-n", "--interval", "-q", "--equexit"].contains(&w.as_str()) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                return self.scan(&rest.get(at..)?.join(" "), depth + 1);
             }
             if SHELLS.contains(&base) {
                 return self.shell_c(&words[i + 1..], depth);
@@ -419,6 +525,65 @@ mod tests {
         let driver = p.for_harness("claude");
         assert_eq!(driver.denied("git push"), None);
         assert!(driver.denied("gh pr create").is_some());
+    }
+
+    #[test]
+    fn rtk_does_not_hide_the_program() {
+        let p = policy();
+        for cmd in [
+            "rtk kill 1",
+            "rtk -v kill 1",
+            "rtk proxy kill 1",
+            "rtk proxy -- kill 1",
+            "rtk err pkill x",
+            "rtk test kill 1",
+            "rtk summary killall x",
+            "rtk run -c 'kill 1'",
+            "rtk systemctl --user kill x",
+            "timeout 5 rtk proxy env A=1 kill 1",
+        ] {
+            assert!(p.denied(cmd).is_some(), "not denied: {cmd}");
+        }
+        for cmd in [
+            "rtk git log",
+            "rtk grep kill src",
+            "rtk proxy echo kill",
+            "rtk gain",
+        ] {
+            assert_eq!(p.denied(cmd), None, "denied: {cmd}");
+        }
+    }
+
+    #[test]
+    fn other_wrappers_do_not_hide_the_program() {
+        let p = policy();
+        for cmd in [
+            "nix develop -c kill 1",
+            "nix develop .#pe --command kill 1",
+            "nix shell nixpkgs#procps -c pkill x",
+            "nix develop -c bash -c 'kill 1'",
+            "direnv exec . kill 1",
+            "setpriv --no-new-privs kill 1",
+            "setpriv --reuid 1000 -- kill 1",
+            "systemd-run --user --wait -p A=b -E X=1 --unit=u kill 1",
+            "systemd-run --user --unit u -- kill 1",
+            "watch -n 1 kill 1",
+            "watch 'kill 1'",
+            "script -qc 'kill 1' /dev/null",
+            "script -c \"kill 1\"",
+        ] {
+            assert!(p.denied(cmd).is_some(), "not denied: {cmd}");
+        }
+        for cmd in [
+            "nix build .#kill",
+            "nix develop -c cargo test",
+            "direnv allow",
+            "systemd-run --user echo kill",
+            "watch -n 1 ls",
+            "script -c 'echo kill' log",
+        ] {
+            assert_eq!(p.denied(cmd), None, "denied: {cmd}");
+        }
     }
 
     #[test]

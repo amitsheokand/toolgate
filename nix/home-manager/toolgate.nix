@@ -18,6 +18,7 @@ let
     };
   opencodeHook = substituteHook ../../adapters/opencode/toolgate-hook.js;
   piHook = substituteHook ../../adapters/pi/toolgate-hook.ts;
+  piFirst = substituteHook ../../adapters/pi/toolgate-first.ts;
   hasHarness = h: lib.elem h cfg.harnesses;
 in
 {
@@ -69,6 +70,7 @@ in
     })
     (lib.mkIf (hasHarness "pi") {
       home.file.".pi/agent/extensions/toolgate-hook.ts".source = piHook;
+      home.file.".pi/agent/extensions/00-toolgate-first.ts".source = piFirst;
     })
     {
       home.activation.toolgateMergeHooks = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
