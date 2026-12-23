@@ -90,6 +90,9 @@ pub struct ProgramDeny {
     /// `[program, subcommand]` pairs refused, e.g. `["systemctl", "kill"]`.
     #[serde(default)]
     pub deny_subcommands: Vec<Vec<String>>,
+    /// Longer commands refused, e.g. `["gh", "pr", "create"]`; options before and between the words are skipped.
+    #[serde(default)]
+    pub deny_commands: Vec<CommandDeny>,
     /// Named commands always allowed, each with its reason.
     #[serde(default)]
     pub exceptions: Vec<Exception>,
@@ -98,11 +101,69 @@ pub struct ProgramDeny {
     pub deny_message: String,
 }
 
+/// One refused command prefix, for every harness unless `harnesses` names some.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CommandDeny {
+    pub words: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+}
+
+/// Options of the refused programs that take the next word as their value.
+const VALUED_GLOBALS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--config-env",
+    "-R",
+    "--repo",
+    "--hostname",
+];
+
+fn starts_with_operands(args: &[String], want: &[String]) -> bool {
+    let mut want = want.iter();
+    let Some(mut next) = want.next() else {
+        return true;
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i].as_str();
+        if word.starts_with('-') {
+            i += if VALUED_GLOBALS.contains(&word) { 2 } else { 1 };
+            continue;
+        }
+        if word != next {
+            return false;
+        }
+        match want.next() {
+            Some(n) => next = n,
+            None => return true,
+        }
+        i += 1;
+    }
+    false
+}
+
 impl ProgramDeny {
+    /// The policy as `harness` sees it: command rules limited to other harnesses are left out.
+    #[must_use]
+    pub fn for_harness(&self, harness: &str) -> Self {
+        let mut out = self.clone();
+        out.deny_commands
+            .retain(|r| r.harnesses.is_empty() || r.harnesses.iter().any(|h| h == harness));
+        out
+    }
+
     /// The first denied program found in `cmd`, as `program` or `program sub`.
     #[must_use]
     pub fn denied(&self, cmd: &str) -> Option<String> {
-        if self.deny_programs.is_empty() && self.deny_subcommands.is_empty() {
+        if self.deny_programs.is_empty()
+            && self.deny_subcommands.is_empty()
+            && self.deny_commands.is_empty()
+        {
             return None;
         }
         self.scan(cmd, 0)
@@ -142,6 +203,12 @@ impl ProgramDeny {
                 {
                     return Some(format!("{base} {sub}"));
                 }
+            }
+            if let Some(rule) = self.deny_commands.iter().find(|r| {
+                r.words.first().is_some_and(|w| w == base)
+                    && starts_with_operands(&words[i + 1..], &r.words[1..])
+            }) {
+                return Some(rule.words.join(" "));
             }
             if SHELLS.contains(&base) {
                 return self.shell_c(&words[i + 1..], depth);
@@ -305,12 +372,53 @@ mod tests {
         ProgramDeny {
             deny_programs: vec!["kill".into(), "pkill".into(), "killall".into()],
             deny_subcommands: vec![vec!["systemctl".into(), "kill".into()]],
+            deny_commands: vec![],
             exceptions: vec![Exception {
                 command: "/home/u/work/coord-argon/bin/kill-exact".into(),
                 reason: "ends one pid only when PID:START matches".into(),
             }],
             deny_message: "use kill-exact".into(),
         }
+    }
+
+    #[test]
+    fn a_command_rule_skips_options_and_keeps_to_its_harnesses() {
+        let rule = |words: &[&str], harnesses: &[&str]| CommandDeny {
+            words: words.iter().map(ToString::to_string).collect(),
+            harnesses: harnesses.iter().map(ToString::to_string).collect(),
+        };
+        let p = ProgramDeny {
+            deny_commands: vec![
+                rule(&["git", "push"], &["cursor", "pi"]),
+                rule(&["gh", "pr", "create"], &[]),
+            ],
+            ..ProgramDeny::default()
+        };
+        let worker = p.for_harness("pi");
+        for cmd in [
+            "git push",
+            "git -C /tmp/x push origin main",
+            "git -c a=b --git-dir /x push",
+            "timeout 5 git push",
+            "bash -c 'git push'",
+            "true && gh pr create --fill",
+            "gh -R o/r pr create",
+            "gh pr -R o/r create",
+        ] {
+            assert!(worker.denied(cmd).is_some(), "not denied: {cmd}");
+        }
+        for cmd in [
+            "git log push",
+            "git stash push",
+            "echo git push",
+            "gh pr view 1",
+            "gh pr list",
+        ] {
+            assert_eq!(worker.denied(cmd), None, "denied: {cmd}");
+        }
+        let driver = p.for_harness("claude");
+        assert_eq!(driver.denied("git push"), None);
+        assert!(driver.denied("gh pr create").is_some());
     }
 
     #[test]

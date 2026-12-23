@@ -294,7 +294,8 @@ fn args_has_path_scope(args: &NormalizedArgs) -> bool {
 
 fn program_deny_pre(event: &ToolEvent, deny: &ProgramDeny) -> Decision {
     let cmd = event.args.command.as_deref().unwrap_or("");
-    match deny.denied(cmd) {
+    let harness = format!("{:?}", event.harness).to_lowercase();
+    match deny.for_harness(&harness).denied(cmd) {
         None => Decision::Allow,
         Some(found) => Decision::Deny {
             agent_message: if deny.deny_message.is_empty() {
