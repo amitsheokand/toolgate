@@ -48,7 +48,7 @@ pub struct ScopeRule {
 pub struct ClipRule {
     #[serde(default = "default_min_bytes")]
     pub min_bytes: usize,
-    /// One output cap in bytes for shell/MCP/Read/Grep/Glob/Claude `Poll`
+    /// One output cap in bytes for shell/MCP/Grep/Glob/Claude `Poll`
     /// post results. `None` (default) is exactly the `min_bytes` behaviour.
     #[serde(default)]
     pub max_bytes: Option<usize>,
@@ -228,7 +228,8 @@ fn decide_post(
         let eligible = match &event.tool {
             ToolKind::Mcp { .. } => true,
             ToolKind::Shell => shell_post_clip_enabled(event.harness),
-            ToolKind::Read | ToolKind::Grep | ToolKind::Glob => true,
+            // Not `Read`: whoever opens a file has chosen what to see and bounds it by lines.
+            ToolKind::Grep | ToolKind::Glob => true,
             ToolKind::Other(name) if name == "Poll" => {
                 event.harness == crate::event::Harness::Claude
             }
@@ -638,7 +639,6 @@ reason = "ends one pid only when PID:START matches"
                     tool: "t".into(),
                 },
             ),
-            (Harness::Claude, ToolKind::Read),
             (Harness::Claude, ToolKind::Grep),
             (Harness::Cursor, ToolKind::Glob),
             (Harness::Claude, ToolKind::Other("Poll".into())),
@@ -715,6 +715,25 @@ reason = "ends one pid only when PID:START matches"
     }
 
     #[test]
+    fn max_bytes_never_cuts_a_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = capped_policy(128);
+        for harness in [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Opencode,
+            Harness::Pi,
+        ] {
+            let event = post_ev(harness, ToolKind::Read, "x".repeat(20_000));
+            assert_eq!(
+                decide(&event, &policy, Some(dir.path())).applied,
+                Decision::Allow,
+                "{harness:?}"
+            );
+        }
+    }
+
+    #[test]
     fn max_bytes_archive_not_writable_passes_unshortened() {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("blocker");
@@ -743,7 +762,7 @@ reason = "ends one pid only when PID:START matches"
         let policy = capped_policy(64);
         let body = format!("a{}", "α".repeat(60));
         assert!(body.len() > 64);
-        let event = post_ev(Harness::Claude, ToolKind::Read, body.clone());
+        let event = post_ev(Harness::Claude, ToolKind::Grep, body.clone());
         let out = decide(&event, &policy, Some(&archive));
         let Decision::ReplaceOutput { text, .. } = &out.applied else {
             panic!("must clip, got {:?}", out.applied);

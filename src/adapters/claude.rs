@@ -181,7 +181,7 @@ mod tests {
 
     /// The shapes real sessions hold (27 Dec): a replacement in any other shape is dropped by Claude Code.
     #[test]
-    fn real_read_poll_and_grep_results_are_capped_in_their_own_shape() {
+    fn real_poll_and_grep_results_are_capped_in_their_own_shape_and_read_is_not() {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = dir.path().join("archive");
         let mut policy = crate::policy::Policy::default();
@@ -215,6 +215,10 @@ mod tests {
             policy.clip.max_bytes = Some(1000);
             let outcome = crate::policy::decide(&ev, &policy, Some(&archive));
             let reply = render("PostToolUse", &input, &outcome);
+            if tool == "Read" {
+                assert_eq!(reply, json!({}), "a Read is never cut");
+                continue;
+            }
             let mut updated = reply["hookSpecificOutput"]["updatedToolOutput"].clone();
             let text = updated
                 .pointer(place)
@@ -234,12 +238,12 @@ mod tests {
     }
 
     #[test]
-    fn structured_read_text_clips_back_into_its_shape() {
+    fn structured_text_clips_back_into_its_shape() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut policy = crate::policy::Policy::default();
         policy.clip.max_bytes = Some(64);
         let long = "x".repeat(200);
-        let input = json!({"tool_name": "Read", "tool_response": {
+        let input = json!({"tool_name": "Grep", "tool_response": {
             "type": "text", "text": long.clone(), "other": 7}});
         let ev = parse("PostToolUse", &input);
         assert_eq!(ev.output.as_deref(), Some(long.as_str()));
