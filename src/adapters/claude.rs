@@ -28,9 +28,33 @@ pub fn parse(event_name: &str, value: &Value) -> crate::event::ToolEvent {
         };
     }
     if event_name == "PostToolUse" {
-        ev.output = value.get("tool_response").map(response_text);
+        ev.output = value
+            .get("tool_response")
+            .and_then(|v| capped_tool_text(&ev.tool, v));
     }
     ev
+}
+
+/// Text a post decision may shorten. `Read`, `Grep`, `Glob` and `Poll`, which only the `max_bytes`
+/// cap reaches, give plain text that [`keep_shape`] can put back where it was. An image or an unknown
+/// object gives `None` and passes untouched. Every other tool keeps [`response_text`].
+fn capped_tool_text(tool: &ToolKind, v: &Value) -> Option<String> {
+    let capped_only = matches!(tool, ToolKind::Read | ToolKind::Grep | ToolKind::Glob)
+        || matches!(tool, ToolKind::Other(name) if name == "Poll");
+    if !capped_only || v.get("stdout").is_some() {
+        return Some(response_text(v));
+    }
+    v.as_str()
+        .or_else(|| v.pointer(text_place(v)?)?.as_str())
+        .map(str::to_owned)
+}
+
+/// Where a structured result holds its text, as Claude Code sends it: `Read` in `file.content` (an
+/// image has `file.base64`), `Poll` and `Grep` in `content`, others in `text`.
+fn text_place(v: &Value) -> Option<&'static str> {
+    ["/file/content", "/content", "/text"]
+        .into_iter()
+        .find(|place| v.pointer(place).is_some_and(Value::is_string))
 }
 
 /// MCP results arrive as `[{type: "text", text}]`; Bash as `{stdout, stderr}`.
@@ -55,12 +79,22 @@ fn response_text(v: &Value) -> String {
 /// `stdout` gets the text, which already holds both streams, and every other field is unchanged.
 fn keep_shape(mut reply: Value, input: &Value) -> Value {
     let shape = input.get("tool_response").and_then(Value::as_object);
-    let text = reply.pointer_mut("/hookSpecificOutput/updatedToolOutput");
-    if let (Some(shape), Some(text)) = (shape.filter(|o| o.contains_key("stdout")), text) {
-        let mut shape = shape.clone();
-        shape.insert("stdout".into(), text.take());
-        shape.insert("stderr".into(), json!(""));
-        *text = Value::Object(shape);
+    if let Some(text) = reply.pointer_mut("/hookSpecificOutput/updatedToolOutput") {
+        if let Some(shape) = shape.filter(|o| o.contains_key("stdout")) {
+            let mut shape = shape.clone();
+            shape.insert("stdout".into(), text.take());
+            shape.insert("stderr".into(), json!(""));
+            *text = Value::Object(shape);
+        } else if let Some((full, place)) = input
+            .get("tool_response")
+            .and_then(|full| Some((full, text_place(full)?)))
+        {
+            let mut full = full.clone();
+            if let Some(slot) = full.pointer_mut(place) {
+                *slot = text.take();
+            }
+            *text = full;
+        }
     }
     reply
 }
@@ -127,6 +161,122 @@ mod tests {
         );
         assert_eq!(ev.session_id, "s1");
         assert_eq!(ev.tool, ToolKind::Read);
+    }
+
+    #[test]
+    fn read_image_result_has_no_plain_text_and_passes_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = crate::policy::Policy::default();
+        policy.clip.max_bytes = Some(64);
+        let input = json!({"tool_name": "Read", "tool_response": {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "x".repeat(500)}}});
+        let ev = parse("PostToolUse", &input);
+        assert_eq!(ev.tool, ToolKind::Read);
+        assert_eq!(ev.output, None);
+        let outcome = crate::policy::decide(&ev, &policy, Some(&dir.path().join("archive")));
+        assert_eq!(outcome.applied, crate::policy::Decision::Allow);
+        assert_eq!(render("PostToolUse", &input, &outcome), json!({}));
+    }
+
+    /// The shapes real sessions hold (27 Dec): a replacement in any other shape is dropped by Claude Code.
+    #[test]
+    fn real_read_poll_and_grep_results_are_capped_in_their_own_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let mut policy = crate::policy::Policy::default();
+        let long = "x".repeat(20_000);
+        let shapes = [
+            (
+                "Read",
+                "/file/content",
+                json!({"type": "text", "file": {"filePath": "/a", "content": long,
+                "numLines": 1, "startLine": 1, "totalLines": 1}}),
+            ),
+            (
+                "Poll",
+                "/content",
+                json!({"content": long, "eventCount": 2, "remainingWakeCount": 1,
+                "media": [{"data": "picture"}], "provenance": [1]}),
+            ),
+            (
+                "Grep",
+                "/content",
+                json!({"mode": "content", "filenames": [], "content": long}),
+            ),
+        ];
+        for (tool, place, response) in shapes {
+            let input = json!({"tool_name": tool, "tool_response": response});
+            let ev = parse("PostToolUse", &input);
+            assert_eq!(ev.output.as_deref(), Some(long.as_str()), "{tool}");
+            policy.clip.max_bytes = None;
+            let today = crate::policy::decide(&ev, &policy, Some(&archive));
+            assert_eq!(today.applied, crate::policy::Decision::Allow, "{tool}");
+            policy.clip.max_bytes = Some(1000);
+            let outcome = crate::policy::decide(&ev, &policy, Some(&archive));
+            let reply = render("PostToolUse", &input, &outcome);
+            let mut updated = reply["hookSpecificOutput"]["updatedToolOutput"].clone();
+            let text = updated
+                .pointer(place)
+                .and_then(Value::as_str)
+                .expect(tool)
+                .to_owned();
+            assert!(
+                text.len() < 1400 && text.contains("full output archived at"),
+                "{tool}: {text}"
+            );
+            *updated.pointer_mut(place).expect(tool) = json!(long);
+            assert_eq!(updated, response, "{tool}: every other field is unchanged");
+        }
+        let image = json!({"tool_name": "Read", "tool_response":
+            {"type": "image", "file": {"base64": long, "type": "image/png"}}});
+        assert_eq!(parse("PostToolUse", &image).output, None);
+    }
+
+    #[test]
+    fn structured_read_text_clips_back_into_its_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = crate::policy::Policy::default();
+        policy.clip.max_bytes = Some(64);
+        let long = "x".repeat(200);
+        let input = json!({"tool_name": "Read", "tool_response": {
+            "type": "text", "text": long.clone(), "other": 7}});
+        let ev = parse("PostToolUse", &input);
+        assert_eq!(ev.output.as_deref(), Some(long.as_str()));
+        let outcome = crate::policy::decide(&ev, &policy, Some(&dir.path().join("archive")));
+        assert!(matches!(
+            outcome.applied,
+            crate::policy::Decision::ReplaceOutput { .. }
+        ));
+        let reply = render("PostToolUse", &input, &outcome);
+        let updated = &reply["hookSpecificOutput"]["updatedToolOutput"];
+        assert_eq!(updated["type"], "text");
+        assert_eq!(updated["other"], 7);
+        let text = updated["text"].as_str().expect("text field");
+        assert!(
+            text.contains("\n\n[toolgate] full output archived at "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn poll_plain_string_result_is_capped_on_claude() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = crate::policy::Policy::default();
+        policy.clip.max_bytes = Some(64);
+        let input = json!({"tool_name": "Poll", "tool_response": "x".repeat(200)});
+        let ev = parse("PostToolUse", &input);
+        assert_eq!(ev.tool, ToolKind::Other("Poll".into()));
+        assert_eq!(ev.output.as_deref(), Some("x".repeat(200).as_str()));
+        let outcome = crate::policy::decide(&ev, &policy, Some(&dir.path().join("archive")));
+        let reply = render("PostToolUse", &input, &outcome);
+        let updated = reply["hookSpecificOutput"]["updatedToolOutput"]
+            .as_str()
+            .expect("string result stays a string");
+        assert!(
+            updated.contains("[toolgate] full output archived at "),
+            "{updated}"
+        );
     }
 
     #[test]
