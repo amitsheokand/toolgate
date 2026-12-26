@@ -48,12 +48,17 @@ pub struct ScopeRule {
 pub struct ClipRule {
     #[serde(default = "default_min_bytes")]
     pub min_bytes: usize,
+    /// One output cap in bytes for shell/MCP/Grep/Glob/Claude `Poll`
+    /// post results. `None` (default) is exactly the `min_bytes` behaviour.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 impl Default for ClipRule {
     fn default() -> Self {
         Self {
             min_bytes: default_min_bytes(),
+            max_bytes: None,
         }
     }
 }
@@ -103,6 +108,7 @@ impl Default for Policy {
             },
             clip: ClipRule {
                 min_bytes: default_min_bytes(),
+                max_bytes: None,
             },
             shell: ShellRule::default(),
         }
@@ -162,12 +168,8 @@ pub fn resolve_mode(file: &Policy, env_override: Option<&str>) -> PolicyMode {
 /// Pure policy evaluation (no I/O except optional archive write via `archive_dir`).
 #[must_use]
 pub fn decide(event: &ToolEvent, policy: &Policy, archive_dir: Option<&Path>) -> PolicyOutcome {
-    let archive_dir = if policy.mode == PolicyMode::Observe {
-        None
-    } else {
-        archive_dir
-    };
-    let raw = decide_inner(event, policy, archive_dir);
+    let archive_writes = policy.mode != PolicyMode::Observe;
+    let raw = decide_inner(event, policy, archive_dir, archive_writes);
     let rule_id = rule_id_of(&raw);
     let applied = if policy.mode == PolicyMode::Observe {
         Decision::Allow
@@ -190,10 +192,15 @@ fn rule_id_of(d: &Decision) -> Option<String> {
     }
 }
 
-fn decide_inner(event: &ToolEvent, policy: &Policy, archive_dir: Option<&Path>) -> Decision {
+fn decide_inner(
+    event: &ToolEvent,
+    policy: &Policy,
+    archive_dir: Option<&Path>,
+    archive_writes: bool,
+) -> Decision {
     match event.phase {
         Phase::Pre => decide_pre(event, policy),
-        Phase::Post => decide_post(event, policy, archive_dir),
+        Phase::Post => decide_post(event, policy, archive_dir, archive_writes),
     }
 }
 
@@ -210,11 +217,33 @@ fn decide_pre(event: &ToolEvent, policy: &Policy) -> Decision {
     }
 }
 
-fn decide_post(event: &ToolEvent, policy: &Policy, archive_dir: Option<&Path>) -> Decision {
+fn decide_post(
+    event: &ToolEvent,
+    policy: &Policy,
+    archive_dir: Option<&Path>,
+    archive_writes: bool,
+) -> Decision {
     let output = event.output.as_deref().unwrap_or("");
+    if let Some(max_bytes) = policy.clip.max_bytes {
+        let eligible = match &event.tool {
+            ToolKind::Mcp { .. } => true,
+            ToolKind::Shell => shell_post_clip_enabled(event.harness),
+            // Not `Read`: whoever opens a file has chosen what to see and bounds it by lines.
+            ToolKind::Grep | ToolKind::Glob => true,
+            ToolKind::Other(name) if name == "Poll" => {
+                event.harness == crate::event::Harness::Claude
+            }
+            _ => false,
+        };
+        if !eligible || output.len() <= max_bytes {
+            return Decision::Allow;
+        }
+        return clip_output_capped(output, max_bytes, archive_dir, archive_writes);
+    }
     if output.len() < policy.clip.min_bytes {
         return Decision::Allow;
     }
+    let archive_dir = if archive_writes { archive_dir } else { None };
     match &event.tool {
         ToolKind::Mcp { .. } => clip_output_decision(output, policy.clip.min_bytes, archive_dir),
         ToolKind::Shell if shell_post_clip_enabled(event.harness) => {
@@ -393,6 +422,41 @@ fn clip_output_decision(output: &str, min_bytes: usize, archive_dir: Option<&Pat
     }
 }
 
+/// `max_bytes` path: clip only when the full output is archived, so an
+/// unwritable (or unconfigured) archive passes the result unshortened.
+/// In observe mode no archive is written and the raw decision is the
+/// would-be clip; `decide` masks it to `Allow`.
+fn clip_output_capped(
+    output: &str,
+    max_bytes: usize,
+    archive_dir: Option<&Path>,
+    archive_writes: bool,
+) -> Decision {
+    if output.len() <= max_bytes {
+        return Decision::Allow;
+    }
+    let clipped = run::clip_utf8(output, max_bytes);
+    if !archive_writes {
+        return Decision::ReplaceOutput {
+            text: clipped,
+            rule_id: "clip.output".into(),
+        };
+    }
+    let Some(dir) = archive_dir else {
+        return Decision::Allow;
+    };
+    let Some(path) = archive_output(output, dir) else {
+        return Decision::Allow;
+    };
+    Decision::ReplaceOutput {
+        text: format!(
+            "{clipped}\n\n[toolgate] full output archived at {}",
+            path.display()
+        ),
+        rule_id: "clip.output".into(),
+    }
+}
+
 fn archive_output(body: &str, dir: &Path) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
@@ -545,6 +609,194 @@ reason = "ends one pid only when PID:START matches"
         assert_eq!(run("kill-exact --yes 1:2"), Decision::Allow);
         // the compiled rules still apply
         assert!(matches!(run("rm -rf /"), Decision::Deny { .. }));
+    }
+
+    fn post_ev(harness: Harness, tool: ToolKind, output: String) -> ToolEvent {
+        ToolEvent {
+            harness,
+            phase: Phase::Post,
+            tool,
+            args: NormalizedArgs::default(),
+            output: Some(output),
+            session_id: "s".into(),
+            cwd: "/tmp/ws".into(),
+        }
+    }
+
+    fn capped_policy(max_bytes: usize) -> Policy {
+        let mut policy = Policy::default();
+        policy.clip.max_bytes = Some(max_bytes);
+        policy
+    }
+
+    fn capped_tools() -> Vec<(Harness, ToolKind)> {
+        vec![
+            (Harness::Opencode, ToolKind::Shell),
+            (
+                Harness::Cursor,
+                ToolKind::Mcp {
+                    server: "srv".into(),
+                    tool: "t".into(),
+                },
+            ),
+            (Harness::Claude, ToolKind::Grep),
+            (Harness::Cursor, ToolKind::Glob),
+            (Harness::Claude, ToolKind::Other("Poll".into())),
+        ]
+    }
+
+    fn head_tail_len(clipped: &str) -> usize {
+        let (head, rest) = clipped.split_once("... [").expect("elision head");
+        let (_, tail) = rest.split_once("] ...").expect("elision tail");
+        head.len() + tail.len()
+    }
+
+    #[test]
+    fn max_bytes_parses_and_defaults_to_none() {
+        let policy: Policy = toml::from_str("[clip]\nmax_bytes = 123\n").expect("toml");
+        assert_eq!(policy.clip.max_bytes, Some(123));
+        assert_eq!(policy.clip.min_bytes, default_min_bytes());
+        let policy: Policy = toml::from_str("").expect("empty toml");
+        assert_eq!(policy.clip.max_bytes, None);
+    }
+
+    #[test]
+    fn max_bytes_at_cap_passes_and_over_cap_clips_each_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let policy = capped_policy(128);
+        for (harness, tool) in capped_tools() {
+            let at = post_ev(harness, tool.clone(), "x".repeat(128));
+            assert_eq!(
+                decide(&at, &policy, Some(&archive)).applied,
+                Decision::Allow,
+                "{tool:?} at cap"
+            );
+            let over_text = "x".repeat(129);
+            let over = post_ev(harness, tool.clone(), over_text.clone());
+            let out = decide(&over, &policy, Some(&archive));
+            let Decision::ReplaceOutput { text, rule_id } = &out.applied else {
+                panic!("{tool:?} over cap must clip, got {:?}", out.applied);
+            };
+            assert_eq!(rule_id, "clip.output", "{tool:?}");
+            let (clipped, path) = text
+                .split_once("\n\n[toolgate] full output archived at ")
+                .expect("archive line");
+            assert!(
+                head_tail_len(clipped) <= 128,
+                "{tool:?} head+tail over cap: {clipped:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(path).expect("archive read"),
+                over_text,
+                "{tool:?} archive must hold the whole output"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bytes_unset_leaves_read_grep_glob_poll_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy::default();
+        assert_eq!(policy.clip.max_bytes, None);
+        for (harness, tool) in [
+            (Harness::Claude, ToolKind::Read),
+            (Harness::Claude, ToolKind::Grep),
+            (Harness::Claude, ToolKind::Glob),
+            (Harness::Claude, ToolKind::Other("Poll".into())),
+        ] {
+            let event = post_ev(harness, tool.clone(), "x".repeat(9000));
+            assert_eq!(
+                decide(&event, &policy, Some(dir.path())).applied,
+                Decision::Allow,
+                "{tool:?} without max_bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bytes_never_cuts_a_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = capped_policy(128);
+        for harness in [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Opencode,
+            Harness::Pi,
+        ] {
+            let event = post_ev(harness, ToolKind::Read, "x".repeat(20_000));
+            assert_eq!(
+                decide(&event, &policy, Some(dir.path())).applied,
+                Decision::Allow,
+                "{harness:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bytes_archive_not_writable_passes_unshortened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("blocker file");
+        let archive = blocker.join("archive");
+        let policy = capped_policy(128);
+        for (harness, tool) in capped_tools() {
+            let event = post_ev(harness, tool.clone(), "x".repeat(129));
+            assert_eq!(
+                decide(&event, &policy, Some(&archive)).applied,
+                Decision::Allow,
+                "{tool:?} with unwritable archive"
+            );
+            assert_eq!(
+                decide(&event, &policy, None).applied,
+                Decision::Allow,
+                "{tool:?} with no archive dir"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bytes_utf8_border_clips_without_replacement_char() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive");
+        let policy = capped_policy(64);
+        let body = format!("a{}", "α".repeat(60));
+        assert!(body.len() > 64);
+        let event = post_ev(Harness::Claude, ToolKind::Grep, body.clone());
+        let out = decide(&event, &policy, Some(&archive));
+        let Decision::ReplaceOutput { text, .. } = &out.applied else {
+            panic!("must clip, got {:?}", out.applied);
+        };
+        assert!(!text.contains('\u{FFFD}'), "{text:?}");
+        let (clipped, path) = text
+            .split_once("\n\n[toolgate] full output archived at ")
+            .expect("archive line");
+        assert!(head_tail_len(clipped) <= 64, "{clipped:?}");
+        assert_eq!(std::fs::read_to_string(path).expect("archive read"), body);
+    }
+
+    #[test]
+    fn max_bytes_shell_harness_list_and_poll_harness_stay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = capped_policy(128);
+        for harness in [Harness::Cursor, Harness::Muse] {
+            let event = post_ev(harness, ToolKind::Shell, "x".repeat(500));
+            assert_eq!(
+                decide(&event, &policy, Some(dir.path())).applied,
+                Decision::Allow,
+                "shell on {harness:?} is not post-clipped"
+            );
+        }
+        let poll = post_ev(
+            Harness::Cursor,
+            ToolKind::Other("Poll".into()),
+            "x".repeat(500),
+        );
+        assert_eq!(
+            decide(&poll, &policy, Some(dir.path())).applied,
+            Decision::Allow,
+            "Poll is only capped on Claude"
+        );
     }
 
     #[test]

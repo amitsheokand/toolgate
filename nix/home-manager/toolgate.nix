@@ -162,7 +162,9 @@ in
                 ];
                 PostToolUse = [
                   {
-                    matcher = "Bash|mcp__.*";
+                    # the one cap reaches Grep and Poll too, so they come here only while it is set; Read never does
+                    matcher = "Bash|mcp__.*"
+                      + lib.optionalString ((cfg.policy.clip.max_bytes or null) != null) "|Grep|Poll";
                     hooks = [
                       {
                         type = "command";

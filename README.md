@@ -14,8 +14,12 @@ measurement arm.
 | `glob.require_path_scope` | true | Deny unscoped glob at repo root |
 | `grep.require_path_scope` | false | Same for grep when enabled |
 | `shell` | built-in deny/allow prefixes | Deny dangerous argv (see `gate::Rules`) |
-| `clip.min_bytes` | 4096 | Head+tail clip + archive large shell/MCP post output |
+| `clip.min_bytes` | 4096 | Head+tail clip + archive large shell/MCP post output (only while `clip.max_bytes` is unset) |
+| `clip.max_bytes` | unset | One head+tail cap, in bytes, for shell/MCP/Grep/Glob and Claude `Poll` post output, never for Read; longer results are clipped with the full text archived |
 | `mode` | enforce | `observe` logs only; never changes harness I/O |
+
+With `clip.max_bytes` set, a result of at most that many bytes passes unchanged and the cap replaces `clip.min_bytes` as the threshold for those tools.
+If the archive cannot be written the result passes unshortened, and results without plain text (e.g. an image) always pass untouched.
 
 Overrides: `TOOLGATE_POLICY=enforce|observe`, `TOOLGATE_TELEMETRY=0` disables JSONL.
 
