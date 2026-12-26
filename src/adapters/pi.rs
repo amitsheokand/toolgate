@@ -45,12 +45,24 @@ pub fn parse(event_name: &str, value: &Value) -> ToolEvent {
     let output = value
         .get("content")
         .and_then(|c| c.as_array())
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+        .and_then(|parts| {
+            // Read/Grep/Glob results carrying a non-text part (e.g. an
+            // image) have no plain text to shorten: pass them untouched.
+            // Other tools keep the text-join exactly as before.
+            if matches!(tool, ToolKind::Read | ToolKind::Grep | ToolKind::Glob)
+                && parts
+                    .iter()
+                    .any(|p| p.get("text").and_then(Value::as_str).is_none())
+            {
+                return None;
+            }
+            Some(
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
         });
     ToolEvent {
         harness: Harness::Pi,
@@ -161,6 +173,17 @@ mod tests {
         });
         let ev = parse("tool_call", &payload);
         assert_eq!(ev.args.command.as_deref(), Some("rm -rf /"));
+    }
+
+    #[test]
+    fn read_image_part_has_no_plain_text() {
+        let payload = json!({
+            "toolName": "read",
+            "content": [{"type": "image", "data": "x".repeat(500)}]
+        });
+        let ev = parse("tool_result", &payload);
+        assert_eq!(ev.tool, ToolKind::Read);
+        assert_eq!(ev.output, None);
     }
 
     #[test]
