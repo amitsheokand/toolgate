@@ -12,6 +12,10 @@ rustPlatform.buildRustPackage {
   pname = "toolgate";
   version = "0.1.0";
 
+  # nixpkgs since December 2026 forces the system's AWS-LC, sqlite and zstd on every Rust
+  # package. This one uses the copies its Cargo.lock names, as before.
+  dontCargoUseSystemLibs = true;
+
   src = lib.cleanSourceWith {
     src = lib.cleanSource ../.;
     filter =
