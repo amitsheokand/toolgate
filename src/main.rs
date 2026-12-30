@@ -28,6 +28,7 @@ enum HarnessCli {
     Claude,
     Cursor,
     Muse,
+    Grok,
     Opencode,
     Pi,
 }
@@ -38,6 +39,7 @@ impl From<HarnessCli> for toolgate::event::Harness {
             HarnessCli::Claude => Self::Claude,
             HarnessCli::Cursor => Self::Cursor,
             HarnessCli::Muse => Self::Muse,
+            HarnessCli::Grok => Self::Grok,
             HarnessCli::Opencode => Self::Opencode,
             HarnessCli::Pi => Self::Pi,
         }

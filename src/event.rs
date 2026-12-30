@@ -10,6 +10,7 @@ pub enum Harness {
     Claude,
     Cursor,
     Muse,
+    Grok,
     Opencode,
     Pi,
 }
@@ -21,6 +22,7 @@ impl Harness {
             Self::Claude => "claude",
             Self::Cursor => "cursor",
             Self::Muse => "muse",
+            Self::Grok => "grok",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
         }

@@ -42,6 +42,7 @@ fn run_case(harness: Harness, event: &str, stem: &str, home: &PathBuf, cwd: Opti
         Harness::Claude => "claude",
         Harness::Cursor => "cursor",
         Harness::Muse => "muse",
+        Harness::Grok => "grok",
         Harness::Opencode => "opencode",
         Harness::Pi => "pi",
     });
