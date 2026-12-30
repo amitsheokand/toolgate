@@ -34,7 +34,15 @@ pub fn parse(event_name: &str, value: &Value) -> ToolEvent {
     let hook_event = value.get("hook_event_name").and_then(Value::as_str);
     let tool_name = value.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let classify = classify_name(hook_event, tool_name);
-    let tool = map_tool_name(classify, value);
+    let mut tool = map_tool_name(classify, value);
+    // A tool nobody named that carries a command runs it: the shell rules apply to it.
+    let unknown_command = match &tool {
+        ToolKind::Other(_) => command_of(value.get("tool_input")),
+        _ => None,
+    };
+    if unknown_command.is_some() {
+        tool = ToolKind::Shell;
+    }
     let cwd = value
         .get("cwd")
         .and_then(Value::as_str)
@@ -53,7 +61,8 @@ pub fn parse(event_name: &str, value: &Value) -> ToolEvent {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
-    let args = normalize_args(value, &tool);
+    let mut args = normalize_args(value, &tool);
+    args.command = args.command.or(unknown_command);
     let output = post_output(event_name, value);
     ToolEvent {
         harness: Harness::Cursor,
@@ -109,11 +118,15 @@ fn mcp_kind(value: &Value, tool: &str) -> ToolKind {
 
 fn map_tool_name(name: &str, value: &Value) -> ToolKind {
     match name {
-        "Read" | "beforeReadFile" => ToolKind::Read,
-        "Write" | "afterFileEdit" => ToolKind::Write,
-        "Edit" => ToolKind::Edit,
-        "Shell" | "Bash" | "beforeShellExecution" | "afterShellExecution" => ToolKind::Shell,
-        "Grep" => ToolKind::Grep,
+        "Read" | "beforeReadFile" | "read_file" => ToolKind::Read,
+        "Write" | "afterFileEdit" | "write" | "write_file" => ToolKind::Write,
+        "Edit" | "search_replace" => ToolKind::Edit,
+        "Shell"
+        | "Bash"
+        | "beforeShellExecution"
+        | "afterShellExecution"
+        | "run_terminal_command" => ToolKind::Shell,
+        "Grep" | "grep" => ToolKind::Grep,
         "Glob" => ToolKind::Glob,
         other if other.starts_with("MCP:") => {
             let rest = other.strip_prefix("MCP:").unwrap_or(other);
@@ -165,6 +178,29 @@ fn normalize_args(value: &Value, tool: &ToolKind) -> NormalizedArgs {
             .map(str::to_owned);
     }
     args
+}
+
+/// The command in a tool's input, as a string or as a list of words.
+fn command_of(input: Option<&Value>) -> Option<String> {
+    let parsed;
+    let object = match input? {
+        Value::Object(object) => object,
+        Value::String(json) => {
+            parsed = serde_json::from_str::<Value>(json).ok()?;
+            parsed.as_object()?
+        }
+        _ => return None,
+    };
+    let command = match object.get("command").or_else(|| object.get("cmd"))? {
+        Value::String(command) => command.clone(),
+        Value::Array(words) => words
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    (!command.trim().is_empty()).then_some(command)
 }
 
 fn string_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {

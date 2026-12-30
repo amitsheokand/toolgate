@@ -4,6 +4,7 @@
 
 mod claude;
 mod cursor;
+mod grok;
 mod muse;
 mod opencode;
 mod pi;
@@ -25,6 +26,7 @@ pub fn parse_event(harness: Harness, event_name: &str, value: &Value) -> ToolEve
         Harness::Claude => claude::parse(event_name, value),
         Harness::Cursor => cursor::parse(event_name, value),
         Harness::Muse => muse::parse(event_name, value),
+        Harness::Grok => grok::parse(event_name, value),
         Harness::Opencode => opencode::parse(event_name, value),
         Harness::Pi => pi::parse(event_name, value),
     }
@@ -43,6 +45,7 @@ pub fn render_reply(
         Harness::Claude => claude::render(event_name, input, outcome),
         Harness::Cursor => cursor::render(event_name, outcome),
         Harness::Muse => muse::render(event_name, outcome),
+        Harness::Grok => claude::render(event_name, input, outcome),
         Harness::Opencode => opencode::render(event_name, outcome),
         Harness::Pi => pi::render(event_name, outcome),
     }
